@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "liquid-chrome",
+      "runtimeExecutable": "python3",
+      "runtimeArgs": ["scripts/serve.py", "5192"],
+      "port": 5192
+    }
+  ]
+}
