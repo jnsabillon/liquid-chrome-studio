@@ -89,6 +89,15 @@ if (uFlowAmp > 0.00001) {
 }
 `;
 
+// Image layers: mix the layer tint toward the picture instead of multiplying, so 100% shows the
+// image's own colors whatever the material preset's tint is.
+const MAP_MIX = /* glsl */ `
+#ifdef USE_MAP
+  vec4 sampledDiffuseColor = texture2D( map, vMapUv );
+  diffuseColor.rgb = mix( diffuseColor.rgb, sampledDiffuseColor.rgb, uImageMix );
+#endif
+`;
+
 export function createLiquidMaterial() {
   const mat = new THREE.MeshPhysicalMaterial({ color: 0xffffff, metalness: 1, roughness: 0.08 });
   mat.userData.uniforms = {
@@ -96,14 +105,16 @@ export function createLiquidMaterial() {
     uFlowAmp: { value: 0 },
     uFlowFreq: { value: 2.2 },
     uFlowSpeed: { value: 0.3 },
+    uImageMix: { value: 0 },
   };
   mat.onBeforeCompile = (shader) => {
     Object.assign(shader.uniforms, mat.userData.uniforms);
     shader.vertexShader = FLOW_HEAD + shader.vertexShader
       .replace('#include <beginnormal_vertex>', FLOW_NORMAL)
       .replace('#include <begin_vertex>', '#include <begin_vertex>\ntransformed += flowOffset;');
+    shader.fragmentShader = 'uniform float uImageMix;\n' + shader.fragmentShader.replace('#include <map_fragment>', MAP_MIX);
   };
-  mat.customProgramCacheKey = () => 'liquid-flow-1';
+  mat.customProgramCacheKey = () => 'liquid-flow-2';
   return mat;
 }
 
@@ -128,6 +139,23 @@ export function applyLook(mat, look) {
   mat.sheen = look.glass > 0.01 ? 0.8 * look.glass : 0;
   mat.sheenColor.set(look.tint);
   mat.sheenRoughness = 0.3;
+}
+
+// Image colors on top of applyLook(). I = layer image settings: colors (0..1) mixes the tint toward
+// the picture; chrome goes from candy paint under a clear coat (0) to metal tinted by the image (1).
+// Droplets (isDrop) take the image's accent color instead of the texture.
+const _accent = new THREE.Color();
+export function applyImageLook(mat, look, I, tex, accent, isDrop = false) {
+  const k = tex || accent ? I.colors : 0;
+  if (isDrop) {
+    if (k > 0) mat.color.set(look.tint).lerp(_accent.set(accent), k);
+  } else {
+    const map = k > 0 ? tex : null;
+    if (mat.map !== map) { mat.map = map; mat.needsUpdate = true; }
+    mat.userData.uniforms.uImageMix.value = k;
+  }
+  mat.metalness = (1 - look.glass) * (1 - k * (1 - I.chrome));
+  mat.clearcoat = Math.max(look.clearcoat, k * (1 - I.chrome));
 }
 
 export function applyFlow(mat, liq) {

@@ -5,15 +5,24 @@ import { FONTS, preloadFontCss, addFontFile } from './fonts.js';
 
 const DEG = 180 / Math.PI;
 const pct = (v) => Math.round(v * 100) + '%';
-const TYPE_LABEL = { text: 'Text', star: 'Star', blob: 'Blob' };
-const TYPE_GLYPH = { text: 'Aa', star: '✦', blob: '◍' };
+const TYPE_LABEL = { text: 'Text', star: 'Star', blob: 'Blob', image: 'Image' };
+const TYPE_GLYPH = { text: 'Aa', star: '✦', blob: '◍', image: '▣' };
+const IMAGE_ACCEPT = 'image/png,image/jpeg,.png,.jpg,.jpeg';
+const STATUS_TEXT = {
+  missing: 'This image isn’t stored in this browser. Upload it again with Replace image.',
+  empty: 'Nothing is left after removing the background. Lower the tolerance or switch Shape to Full image.',
+};
+const clip = (s) => (s.length > 22 ? s.slice(0, 21) + '…' : s);
 
 export function displayName(obj) {
-  if (obj.type === 'text') {
-    const first = (obj.text.content || '').split('\n').find((l) => l.trim()) || 'Empty text';
-    return first.length > 22 ? first.slice(0, 21) + '…' : first;
-  }
+  if (obj.type === 'text') return clip((obj.text.content || '').split('\n').find((l) => l.trim()) || 'Empty text');
+  if (obj.type === 'image') return clip(obj.image.name || 'Image');
   return obj.type === 'star' ? `${obj.star.points}-point star` : 'Liquid blob';
+}
+
+function showStatus(note, status) {
+  note.textContent = STATUS_TEXT[status] || '';
+  note.hidden = !STATUS_TEXT[status];
 }
 
 export function buildPanels(app) {
@@ -38,7 +47,10 @@ export function buildPanels(app) {
       li.classList.toggle('hidden-layer', !obj.visible);
       const pick = el('button', 'layer-pick');
       pick.type = 'button';
-      pick.append(el('span', 'layer-glyph', TYPE_GLYPH[obj.type]), el('span', 'layer-name', displayName(obj)));
+      const glyph = el('span', 'layer-glyph', TYPE_GLYPH[obj.type]);
+      const thumb = obj.type === 'image' && app.imageInfo(obj).thumb;
+      if (thumb) { glyph.textContent = ''; glyph.classList.add('thumb'); glyph.style.setProperty('--thumb', `url("${thumb}")`); }
+      pick.append(glyph, el('span', 'layer-name', displayName(obj)));
       pick.addEventListener('click', () => { app.select(obj.id); if (isMobile()) openSheet('object'); });
       const eye = el('button', 'layer-eye');
       eye.type = 'button';
@@ -77,6 +89,7 @@ export function buildPanels(app) {
       button(row, '+ Text', () => app.addObject('text'), 'btn');
       button(row, '+ Star', () => app.addObject('star'), 'btn');
       button(row, '+ Blob', () => app.addObject('blob'), 'btn');
+      button(row, '+ Image', pickImage, 'btn');
       empty.append(row);
       root.append(empty);
       return;
@@ -125,6 +138,8 @@ export function buildPanels(app) {
       const s = section(root, 'Blob shape', { key: 'blob' });
       slider(P, s, { label: 'Tendrils', min: 0, max: 1, step: 0.01, def: 0.55, get: () => obj.blob.complexity, set: (v, c) => { obj.blob.complexity = v; ch('geometry', c); }, fmt: pct });
       button(s, 'New random shape', () => { obj.blob.shapeSeed = Math.floor(Math.random() * 99999); ch('geometry', true); }, 'btn wide');
+    } else if (obj.type === 'image') {
+      imageSection(root, obj, ch);
     }
 
     // liquid
@@ -179,6 +194,73 @@ export function buildPanels(app) {
     vec3Field(P, ts, { label: 'Rotation°', step: 1, digits: 0, get: () => T.rotation.map((r) => r * DEG), set: (v) => { T.rotation = v.map((d) => d / DEG); ch('transform', true); } });
     vec3Field(P, ts, { label: 'Scale', step: 0.05, get: () => T.scale, set: (v) => { T.scale = v.map((x) => Math.max(0.02, x)); ch('transform', true); } });
     button(ts, 'Reset placement', () => { T.position = [0, 0, 0]; T.rotation = [0, 0, 0]; T.scale = [1, 1, 1]; ch('transform', true); P.refresh(); }, 'btn wide');
+  }
+
+  function imageSection(root, obj, ch) {
+    const P = inspector;
+    const I = obj.image;
+    const info = app.imageInfo(obj);
+    const s = section(root, 'Image', { key: 'image' });
+
+    const row = el('div', 'img-row');
+    const th = el('div', 'img-thumb');
+    if (info.thumb) th.style.setProperty('--thumb', `url("${info.thumb}")`);
+    const meta = el('div', 'img-meta');
+    meta.append(el('span', 'img-name', I.name || 'Image'));
+    const rep = el('label', 'btn ghost sm upload');
+    rep.append(el('span', null, 'Replace image'));
+    const inp = el('input');
+    inp.type = 'file'; inp.accept = IMAGE_ACCEPT; inp.hidden = true;
+    inp.addEventListener('change', () => {
+      const f = inp.files && inp.files[0];
+      if (f) app.replaceImage(obj.id, f);
+      inp.value = '';
+    });
+    rep.append(inp);
+    meta.append(rep);
+    row.append(th, meta);
+    s.append(row);
+
+    const note = el('p', 'note warn');
+    note.id = 'img-status';
+    showStatus(note, info.status);
+    s.append(note);
+
+    segmented(P, s, {
+      label: 'Shape',
+      options: [{ value: 'cutout', label: 'Cutout' }, { value: 'full', label: 'Full image' }],
+      get: () => I.shape,
+      set: (v) => { I.shape = v; ch('geometry', true); renderInspector(); },
+    });
+    if (info.keying) {
+      slider(P, s, { label: 'Background tolerance', min: 0, max: 1, step: 0.01, def: 0.25, get: () => I.tolerance, set: (v, c) => { I.tolerance = v; ch('geometry', c); }, fmt: pct });
+      toggle(P, s, { label: 'Cut inner background', get: () => I.innerCut, set: (v) => { I.innerCut = v; ch('geometry', true); } });
+    }
+    // controls below appear only while their parent setting is on, so re-render when that flips
+    const chromeShown = I.colors > 0, raiseShown = I.relief > 0;
+    slider(P, s, {
+      label: 'Image colors', min: 0, max: 1, step: 0.01, def: 1, get: () => I.colors, fmt: (v) => (v > 0 ? pct(v) : 'Off'),
+      set: (v, c) => { I.colors = v; ch('look', c); if (c && v > 0 !== chromeShown) renderInspector(); },
+    });
+    if (chromeShown) {
+      slider(P, s, {
+        label: 'Candy ↔ Chrome', min: 0, max: 1, step: 0.01, def: 0.75, get: () => I.chrome,
+        set: (v, c) => { I.chrome = v; ch('look', c); },
+        fmt: (v) => (v < 0.02 ? 'Candy' : v > 0.98 ? 'Chrome' : pct(v) + ' chrome'),
+      });
+    }
+    slider(P, s, {
+      label: 'Relief', min: 0, max: 1, step: 0.01, def: 0.4, get: () => I.relief, fmt: (v) => (v > 0 ? pct(v) : 'Off'),
+      set: (v, c) => { I.relief = v; ch('geometry', c); if (c && v > 0 !== raiseShown) renderInspector(); },
+    });
+    if (raiseShown) {
+      segmented(P, s, {
+        label: 'Raise',
+        options: [{ value: 'light', label: 'Light parts' }, { value: 'dark', label: 'Dark parts' }],
+        get: () => I.raise,
+        set: (v) => { I.raise = v; ch('geometry', true); },
+      });
+    }
   }
 
   function fontPicker(parent, obj) {
@@ -317,6 +399,14 @@ export function buildPanels(app) {
   $('add-text').addEventListener('click', () => app.addObject('text'));
   $('add-star').addEventListener('click', () => app.addObject('star'));
   $('add-blob').addEventListener('click', () => app.addObject('blob'));
+  const imageInput = $('add-image-input');
+  function pickImage() { imageInput.click(); }
+  $('add-image').addEventListener('click', pickImage);
+  imageInput.addEventListener('change', () => {
+    const f = imageInput.files && imageInput.files[0];
+    if (f) app.addImage(f);
+    imageInput.value = '';
+  });
 
   const modeBtns = document.querySelectorAll('[data-mode]');
   modeBtns.forEach((b) => b.addEventListener('click', () => app.setMode(b.dataset.mode)));
@@ -376,6 +466,13 @@ export function buildPanels(app) {
     syncToolbar,
     setTab,
     onSelection() { renderLayers(); if (tab === 'object') renderInspector(); },
+    // an image layer's picture finished loading: show its thumbnail and image-specific controls
+    onImageReady(id) { renderLayers(); if (tab === 'object' && app.selectedId === id) renderInspector(); },
+    refreshImageStatus() {
+      const note = $('img-status');
+      const obj = app.selected();
+      if (note && obj && obj.type === 'image') showStatus(note, app.imageInfo(obj).status);
+    },
     refreshInspector() {
       if (pendingRefresh) return;
       pendingRefresh = true;

@@ -1,10 +1,11 @@
 // inflate.js
-// Turns a 2D silhouette (text, star, blob) into a liquid, balloon-inflated 3D mesh.
+// Turns a 2D silhouette (text, star, blob, image) into a liquid, balloon-inflated 3D mesh.
 // Pipeline: rasterize → drips → wobble warp → melt blur → swell threshold
 //           → Poisson inflation (∇²u = -1, h = √(2u)) → marching-squares mesh.
 // Units: 1 world unit = 1 em of the font.
 
 import * as THREE from 'three';
+import { gaussBlur } from './imagecore.js';
 
 const SS = 2; // supersampling of the raster relative to the solve grid
 
@@ -229,6 +230,23 @@ function rasterizeBlob(src, D, pads) {
   return downsample(g.getImageData(0, 0, Wc, Hc).data, Wc, Hc);
 }
 
+// ---------- image (outline mask of an uploaded picture) ----------
+// `place` maps grid cells back onto the image: it starts at (ox, oy) and spans wc × hc cells.
+function rasterizeImage(src, D, pads) {
+  const fpx = D * SS;
+  const Wc = Math.ceil(((src.wEm + 2 * pads.pad) * fpx) / SS) * SS;
+  const Hc = Math.ceil(((src.hEm + 2 * pads.pad + pads.padBottom) * fpx) / SS) * SS;
+  const cv = document.createElement('canvas');
+  cv.width = Wc; cv.height = Hc;
+  const g = cv.getContext('2d', { willReadFrequently: true });
+  g.imageSmoothingEnabled = true;
+  g.imageSmoothingQuality = 'high';
+  g.drawImage(src.maskCanvas, pads.pad * fpx, pads.pad * fpx, src.wEm * fpx, src.hEm * fpx);
+  const f = downsample(g.getImageData(0, 0, Wc, Hc).data, Wc, Hc);
+  f.place = { ox: pads.pad * D, oy: pads.pad * D, wc: src.wEm * D, hc: src.hEm * D };
+  return f;
+}
+
 // ---------- 2D liquid operations ----------
 function stamp(m, W, H, cx, cy, r) {
   const x0 = Math.max(0, Math.floor(cx - r - 1)), x1 = Math.min(W - 1, Math.ceil(cx + r + 1));
@@ -287,55 +305,25 @@ function sampleBilinear(m, W, H, x, y) {
   return (a + (b - a) * fx) + ((c + (d - c) * fx) - (a + (b - a) * fx)) * fy;
 }
 
-function warp(f, D, liq, nA, nB) {
+// keep = also return the displacement (dx, dy per cell) so image colors can follow the warp
+function warp(f, D, liq, nA, nB, keep = false) {
   const amp = liq.wobble * 0.075 * D;
   if (amp < 0.05) return f;
   const { m, W, H } = f;
   const fr = (liq.wobbleScale || 1.6) / D;
   const out = new Float32Array(W * H);
+  const dxA = keep ? new Float32Array(W * H) : null, dyA = keep ? new Float32Array(W * H) : null;
   for (let j = 0; j < H; j++) {
     for (let i = 0; i < W; i++) {
       const x = i * fr, y = j * fr;
       const dx = (nA(x, y) + 0.5 * nA(2.03 * x + 5.2, 2.03 * y + 1.3)) * amp;
       const dy = (nB(x, y) + 0.5 * nB(2.03 * x + 3.7, 2.03 * y + 9.1)) * amp;
-      out[j * W + i] = sampleBilinear(m, W, H, i + dx, j + dy);
+      const k = j * W + i;
+      out[k] = sampleBilinear(m, W, H, i + dx, j + dy);
+      if (keep) { dxA[k] = dx; dyA[k] = dy; }
     }
   }
-  return { m: out, W, H };
-}
-
-function boxSizes(sigma) {
-  const n = 3;
-  const wIdeal = Math.sqrt((12 * sigma * sigma) / n + 1);
-  let wl = Math.floor(wIdeal); if (wl % 2 === 0) wl--;
-  const wu = wl + 2;
-  const mIdeal = (12 * sigma * sigma - n * wl * wl - 4 * n * wl - 3 * n) / (-4 * wl - 4);
-  const mm = Math.round(mIdeal);
-  return [0, 1, 2].map((i) => (i < mm ? wl : wu));
-}
-
-function blurLine(src, dst, n, stride, off, r) {
-  const inv = 1 / (2 * r + 1);
-  let acc = 0;
-  for (let k = 0; k <= r && k < n; k++) acc += src[off + k * stride];
-  for (let x = 0; x < n; x++) {
-    dst[off + x * stride] = acc * inv;
-    const add = x + r + 1, rem = x - r;
-    if (add < n) acc += src[off + add * stride];
-    if (rem >= 0) acc -= src[off + rem * stride];
-  }
-}
-
-function gaussBlur(f, sigma) {
-  const { W, H } = f;
-  let a = f.m, b = new Float32Array(W * H);
-  for (const w of boxSizes(sigma)) {
-    const r = (w - 1) >> 1;
-    if (r < 1) continue;
-    for (let j = 0; j < H; j++) blurLine(a, b, W, 1, j * W, r);
-    for (let i = 0; i < W; i++) blurLine(b, a, H, W, i, r);
-  }
-  return { m: a, W, H };
+  return { m: out, W, H, dx: dxA, dy: dyA };
 }
 
 // ---------- Poisson inflation (nested-iteration multigrid, ghost-fluid boundary) ----------
@@ -425,7 +413,8 @@ function solveInflation(phi, W, H) {
 }
 
 // ---------- mesh ----------
-function buildMesh(sys, u, D, inflate, capEm, swellAmp, nK, fk) {
+// extra (image layers): { place, dx, dy, relief: { map, w, h } | null, reliefH } adds UVs and relief
+function buildMesh(sys, u, D, inflate, capEm, swellAmp, nK, fk, extra = null) {
   const { W, H, phi, inside } = sys;
   let minI = Infinity, maxI = -Infinity, minJ = Infinity, maxJ = -Infinity;
   for (let n = 0; n < sys.idx.length; n++) {
@@ -457,6 +446,27 @@ function buildMesh(sys, u, D, inflate, capEm, swellAmp, nK, fk) {
   const vV = new Int32Array(W * H).fill(-1);
   const tanhCap = (x) => capEm * Math.tanh(x / capEm);
 
+  // image layers: UVs that follow the wobble back to where each color came from, and relief height E
+  const uvs = extra ? new Float32Array(nVerts * 2) : null;
+  const wdx = extra && extra.dx, wdy = extra && extra.dy;
+  let uvAt = null, E = null;
+  if (extra) {
+    const P = extra.place;
+    uvAt = (x, y, ddx, ddy) => [(x + ddx + 0.5 - P.ox) / P.wc, 1 - (y + ddy + 0.5 - P.oy) / P.hc];
+    if (extra.relief && extra.reliefH > 0.0005) {
+      const R = extra.relief;
+      E = new Float32Array(W * H);
+      for (let n = 0; n < sys.idx.length; n++) {
+        const k = sys.idx[n], i = k % W, j = (k - i) / W;
+        const [uu, vv] = uvAt(i, j, wdx ? wdx[k] : 0, wdy ? wdy[k] : 0);
+        const r = sampleBilinear(R.map, R.w, R.h, uu * R.w - 0.5, (1 - vv) * R.h - 0.5);
+        const h0 = tanhCap((inflate * Math.sqrt(2 * Math.max(u[k], 0))) / D);
+        // fade out toward the outline so the rim stays smooth; only ever added, never sunk
+        E[k] = extra.reliefH * r * smooth(0, 0.35 * capEm, h0);
+      }
+    }
+  }
+
   const uAt = (k, p, q) => u[k] * (1 - 1 / theta(p, q)); // ghost value
   function nodeVertex(k) {
     if (vNode[k] >= 0) return vNode[k];
@@ -481,12 +491,25 @@ function buildMesh(sys, u, D, inflate, capEm, swellAmp, nK, fk) {
     const c = 1 - th * th;
     const q2 = 2 * uk;
     let nx = -c * (kx * q2 + ks * gx), ny = c * (ky * q2 + ks * gy), nz = q;
+    let e = 0;
+    if (E) {
+      // n ∝ q·(−∂H/∂X, −∂H/∂Y, 1); X grows with i, Y shrinks with j, one cell = 1/D
+      e = E[k];
+      const eL = i > 0 ? E[k - 1] : 0, eR = i < W - 1 ? E[k + 1] : 0;
+      const eU = j > 0 ? E[k - W] : 0, eD = j < H - 1 ? E[k + W] : 0;
+      nx -= q * (eR - eL) * 0.5 * D;
+      ny += q * (eD - eU) * 0.5 * D;
+    }
     const l = Math.hypot(nx, ny, nz) || 1;
     nx /= l; ny /= l; nz /= l;
     const X = toX(i), Y = toY(j);
     const v = vc;
-    pos.set([X, Y, h, X, Y, -h], v * 3);
+    pos.set([X, Y, h + e, X, Y, -(h + e)], v * 3);
     nor.set([nx, ny, nz, nx, ny, -nz], v * 3);
+    if (uvs) {
+      const [uu, vv] = uvAt(i, j, wdx ? wdx[k] : 0, wdy ? wdy[k] : 0);
+      uvs.set([uu, vv, uu, vv], v * 2);
+    }
     vc += 2;
     vNode[k] = v;
     return v;
@@ -509,6 +532,11 @@ function buildMesh(sys, u, D, inflate, capEm, swellAmp, nK, fk) {
     const v = vc;
     pos.set([toX(x), toY(y), 0], v * 3);
     nor.set([nx / l, ny / l, 0], v * 3);
+    if (uvs) {
+      const ddx = wdx ? wdx[ka] + (wdx[kb] - wdx[ka]) * t : 0;
+      const ddy = wdy ? wdy[ka] + (wdy[kb] - wdy[ka]) * t : 0;
+      uvs.set(uvAt(x, y, ddx, ddy), v * 2);
+    }
     vc += 1;
     store[key] = v;
     return v;
@@ -560,6 +588,7 @@ function buildMesh(sys, u, D, inflate, capEm, swellAmp, nK, fk) {
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.BufferAttribute(pos.subarray(0, vc * 3), 3));
   geo.setAttribute('normal', new THREE.BufferAttribute(nor.subarray(0, vc * 3), 3));
+  if (uvs) geo.setAttribute('uv', new THREE.BufferAttribute(uvs.subarray(0, vc * 2), 2));
   geo.setIndex(new THREE.BufferAttribute(index.subarray(0, ic), 1));
   geo.computeBoundingBox();
   geo.computeBoundingSphere();
@@ -572,24 +601,29 @@ function buildMesh(sys, u, D, inflate, capEm, swellAmp, nK, fk) {
 // ---------- public API ----------
 // src: { kind:'text', content, family, weight, letterSpacing, lineHeight, align, thicken }
 //    | { kind:'star', points, sharpness, stretch } | { kind:'blob', shapeSeed, complexity }
+//    | { kind:'image', maskCanvas, wEm, hEm, relief: { map, w, h } | null, reliefH }
 // liq: { melt, wobble, wobbleScale, swell, drips, dripLength, inflate, seed }
 export function buildLiquid(src, liq, budgetCells = 260000) {
   const pads = liquidPads(liq);
   let ext;
   if (src.kind === 'text') { ext = textExtentEm(src); if (!ext) return null; }
   else if (src.kind === 'star') ext = { w: 2, h: 2 * (1 + (src.stretch || 0)) };
+  else if (src.kind === 'image') ext = { w: src.wEm, h: src.hEm };
   else ext = { w: 2.6, h: 2.6 };
   const area = (ext.w + 2 * pads.pad) * (ext.h + 2 * pads.pad + pads.padBottom);
   const D = Math.max(20, Math.min(150, Math.sqrt(budgetCells / area)));
 
   let f = src.kind === 'text' ? rasterizeText(src, D, pads)
     : src.kind === 'star' ? rasterizeStar(src, D, pads)
+    : src.kind === 'image' ? rasterizeImage(src, D, pads)
     : rasterizeBlob(src, D, pads);
   if (!f) return null;
+  const place = f.place || null;
 
   const seed = (liq.seed || 1) * 1013;
   addDrips(f, D, liq, rng(seed + 1));
-  f = warp(f, D, liq, noise2D(seed + 2), noise2D(seed + 3));
+  f = warp(f, D, liq, noise2D(seed + 2), noise2D(seed + 3), !!place);
+  const extra = place ? { place, dx: f.dx || null, dy: f.dy || null, relief: src.relief || null, reliefH: src.reliefH || 0 } : null;
   const sigma = Math.max(0.65, pads.sigmaEm * D);
   f = gaussBlur(f, sigma);
 
@@ -614,7 +648,7 @@ export function buildLiquid(src, liq, budgetCells = 260000) {
 
   const { u, sys } = solveInflation(phi, W, H);
   if (!sys.idx.length) return null;
-  return buildMesh(sys, u, D, liq.inflate ?? 1, 0.42 * (liq.inflate ?? 1) + 0.08, liq.swell * 0.5, nS || noise2D(seed + 4), 1.1 / D);
+  return buildMesh(sys, u, D, liq.inflate ?? 1, 0.42 * (liq.inflate ?? 1) + 0.08, liq.swell * 0.5, nS || noise2D(seed + 4), 1.1 / D, extra);
 }
 
 // Droplet placement around a built shape: returns [{x, y, z, r}]

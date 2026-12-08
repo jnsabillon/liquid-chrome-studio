@@ -187,16 +187,27 @@ export async function exportGLB(app) {
   toast('Packing the 3D model…');
   const { GLTFExporter } = await import('three/addons/exporters/GLTFExporter.js');
   const root = new THREE.Scene();
+  const temp = [];
   for (const obj of app.state.objects) {
     if (!obj.visible) continue;
     const rt = app.runtime.get(obj.id);
     if (!rt || !rt.mesh.geometry.attributes.position) continue;
     const g = rt.group.clone(true);
-    g.name = obj.type === 'text' ? (obj.text.content || 'text').slice(0, 40) : obj.type;
+    g.name = obj.type === 'text' ? (obj.text.content || 'text').slice(0, 40)
+      : obj.type === 'image' ? (obj.image.name || 'image') : obj.type;
+    // the app mixes the tint toward the picture in its shader; a white base color keeps the
+    // exported texture's true colors
+    if (obj.type === 'image' && rt.mat.map) {
+      const m = rt.mat.clone();
+      m.color.set('#ffffff');
+      temp.push(m);
+      g.traverse((c) => { if (c.isMesh && c.material === rt.mat) c.material = m; });
+    }
     root.add(g);
   }
   if (!root.children.length) { toast('Nothing visible to export yet.'); return; }
   const buf = await new GLTFExporter().parseAsync(root, { binary: true });
+  temp.forEach((m) => m.dispose());
   const zip = zipStore([{ name: 'liquid-type.glb', data: new Uint8Array(buf) }]);
   await saveFile('liquid-type-glb.zip', zip);
 }

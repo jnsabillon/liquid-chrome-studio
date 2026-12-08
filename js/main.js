@@ -3,8 +3,9 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import { buildLiquid, placeDroplets } from './inflate.js';
-import { createLiquidMaterial, applyLook, applyFlow, LOOKS, ENV_PRESETS, EnvRig, createPost, Sparkles } from './look.js';
+import { createLiquidMaterial, applyLook, applyFlow, applyImageLook, LOOKS, ENV_PRESETS, EnvRig, createPost, Sparkles } from './look.js';
 import { ensureFont, restoreFonts, DEFAULT_FONT } from './fonts.js';
+import { isImageFile, addImageFile, ensureImage, imageInfo, imageSource, textureFor, accentFor, sceneImages, importSceneImages, pruneImages } from './images.js';
 import { buildPanels } from './panels.js';
 import { toast } from './ui.js';
 import { getDownloads, saveFile, exportPNG, recordVideo, exportGLB } from './export.js';
@@ -43,6 +44,11 @@ function makeObject(type, over = {}) {
     o.blob = { shapeSeed: Math.floor(Math.random() * 99999), complexity: 0.55 };
     Object.assign(o.liquid, { master: 0.75, melt: 0.7, wobble: 0.5, swell: 0.45, flow: 0.45, droplets: 2 });
     o.look = { preset: 'holo', ...clone(LOOKS.holo) };
+  }
+  if (type === 'image') {
+    // id points at the picture in IndexedDB (see images.js)
+    o.image = { id: '', name: 'Image', shape: 'cutout', tolerance: 0.25, innerCut: false, colors: 1, chrome: 0.75, relief: 0.4, raise: 'light' };
+    Object.assign(o.liquid, { master: 0.2, melt: 0.17, wobble: 0.13, swell: 0.12, flow: 0.12, droplets: 3 });
   }
   return merge(o, over);
 }
@@ -84,7 +90,7 @@ function exampleState() {
 function normalize(data) {
   if (!data || !Array.isArray(data.objects)) return null;
   const objects = data.objects
-    .filter((o) => o && ['text', 'star', 'blob'].includes(o.type))
+    .filter((o) => o && ['text', 'star', 'blob', 'image'].includes(o.type) && (o.type !== 'image' || (o.image && o.image.id)))
     .map((o) => {
       const base = makeObject(o.type);
       const m = merge(base, clone(o));
@@ -195,7 +201,9 @@ function ensureRuntime(obj) {
   group.userData.objId = obj.id;
   group.add(mesh);
   objectsRoot.add(group);
-  rt = { group, mesh, mat, drops: [], info: null, builtKey: '', dropKey: '', building: false, queued: null, timer: 0, fullTimer: 0 };
+  // image layers: droplets get their own material (accent color, no texture); status is '' | 'missing' | 'empty'
+  const dropMat = obj.type === 'image' ? createLiquidMaterial() : null;
+  rt = { group, mesh, mat, dropMat, asset: null, status: '', drops: [], info: null, builtKey: '', dropKey: '', building: false, queued: null, timer: 0, fullTimer: 0 };
   runtime.set(obj.id, rt);
   return rt;
 }
@@ -207,6 +215,7 @@ function disposeRuntime(id) {
   objectsRoot.remove(rt.group);
   rt.mesh.geometry.dispose();
   rt.mat.dispose();
+  if (rt.dropMat) rt.dropMat.dispose();
   clearTimeout(rt.timer); clearTimeout(rt.fullTimer);
   runtime.delete(id);
 }
@@ -221,15 +230,34 @@ function applyTransform(obj) {
 }
 
 function syncObject(obj) {
-  const rt = ensureRuntime(obj);
   applyTransform(obj);
+  applyMaterial(obj);
+  applyFlowAll(obj);
+}
+
+// Material preset plus, for image layers, the picture's colors (main mesh) and accent (droplets).
+function applyMaterial(obj) {
+  const rt = ensureRuntime(obj);
   applyLook(rt.mat, obj.look);
+  if (obj.type !== 'image') return;
+  const a = rt.asset;
+  const tex = a ? textureFor(a, obj.image) : null;
+  const accent = a ? accentFor(a, obj.image) : null;
+  applyImageLook(rt.mat, obj.look, obj.image, tex, accent);
+  applyLook(rt.dropMat, obj.look);
+  applyImageLook(rt.dropMat, obj.look, obj.image, null, accent, true);
+}
+
+function applyFlowAll(obj) {
+  const rt = ensureRuntime(obj);
   applyFlow(rt.mat, obj.liquid);
+  if (rt.dropMat) applyFlow(rt.dropMat, obj.liquid);
 }
 
 function geomKey(obj) {
   const L = obj.liquid;
-  const shape = obj.type === 'text' ? obj.text : obj.type === 'star' ? obj.star : obj.blob;
+  let shape = obj.type === 'text' ? obj.text : obj.type === 'star' ? obj.star : obj.blob;
+  if (obj.type === 'image') { const I = obj.image; shape = [I.id, I.shape, I.tolerance, I.innerCut, I.relief, I.raise]; }
   return JSON.stringify([obj.type, shape, L.melt, L.wobble, L.wobbleScale, L.swell, L.drips, L.dripLength, L.inflate, L.seed]);
 }
 
@@ -260,11 +288,20 @@ async function runBuild(id, draft) {
   rt.building = true;
   pendingBuilds++;
   try {
-    const font = obj.type === 'text' ? await ensureFont(obj.text.family) : null;
-    const cur = findObj(id);
-    if (!cur || !runtime.has(id)) return;
+    // wait for the font or image the layer needs; go again if it was switched while loading
+    let font = null, asset = null, cur = obj;
+    for (;;) {
+      const fam = cur.type === 'text' ? cur.text.family : null;
+      const imgId = cur.type === 'image' ? cur.image.id : null;
+      if (fam) font = await ensureFont(fam);
+      if (imgId) asset = await ensureImage(imgId);
+      cur = findObj(id);
+      if (!cur || !runtime.has(id)) return;
+      if ((!fam || cur.text.family === fam) && (!imgId || cur.image.id === imgId)) break;
+    }
     const curKey = geomKey(cur) + (draft ? '|d' : '|f');
-    const res = buildLiquid(sourceOf(cur, font), cur.liquid, draft ? 55000 : 240000);
+    const budget = draft ? 55000 : 240000;
+    const res = cur.type === 'image' ? buildImage(cur, rt, asset, budget) : buildLiquid(sourceOf(cur, font), cur.liquid, budget);
     const old = rt.mesh.geometry;
     rt.mesh.geometry = res ? res.geometry : new THREE.BufferGeometry();
     rt.info = res ? res.info : null;
@@ -281,6 +318,20 @@ async function runBuild(id, draft) {
   }
 }
 
+function buildImage(obj, rt, asset, budget) {
+  const first = rt.asset !== asset;
+  rt.asset = asset;
+  const src = asset ? imageSource(asset, obj.image, obj.liquid) : null;
+  const res = src ? buildLiquid(src, obj.liquid, budget) : null;
+  const status = !asset ? 'missing' : res ? '' : 'empty';
+  const statusChanged = status !== rt.status;
+  rt.status = status;
+  applyMaterial(obj);
+  if (first) panels.onImageReady(obj.id);
+  else if (statusChanged) panels.refreshImageStatus();
+  return res;
+}
+
 function syncDroplets(obj, rt) {
   const key = rt.builtKey + '|' + obj.liquid.droplets + '|' + obj.liquid.seed;
   if (rt.dropKey === key) return;
@@ -288,7 +339,7 @@ function syncDroplets(obj, rt) {
   rt.drops.forEach((d) => rt.group.remove(d));
   rt.drops = [];
   for (const d of placeDroplets(rt.info, Math.round(obj.liquid.droplets), obj.liquid.seed)) {
-    const m = new THREE.Mesh(dropGeo, rt.mat);
+    const m = new THREE.Mesh(dropGeo, rt.dropMat || rt.mat);
     m.position.set(d.x, d.y, d.z);
     m.scale.setScalar(d.r);
     m.userData.objId = obj.id;
@@ -422,9 +473,9 @@ function facingRotation() {
   return [0, r4(Math.atan2(d.x, d.z)), 0];
 }
 
-function addObject(type) {
+function addObject(type, over = {}) {
   const sel = selectedObj();
-  const o = makeObject(type);
+  const o = makeObject(type, over);
   if (type === 'text') {
     o.text.content = 'type here';
     if (sel && sel.type === 'text') { o.look = clone(sel.look); o.text.family = sel.text.family; }
@@ -433,7 +484,7 @@ function addObject(type) {
   const t = orbit.target;
   o.transform.position = [r4(t.x + ((n % 3) - 1) * 0.35), r4(t.y - 0.25 + (n % 2) * 0.5), r4(t.z + 0.3)];
   o.transform.rotation = facingRotation();
-  if (type !== 'text') o.transform.scale = [0.5, 0.5, 0.5];
+  if (type !== 'text') o.transform.scale = type === 'image' ? [0.75, 0.75, 0.75] : [0.5, 0.5, 0.5];
   state.objects.push(o);
   syncObject(o);
   requestBuild(o, true);
@@ -447,6 +498,57 @@ function addObject(type) {
     });
   }
 }
+
+// Adds an uploaded PNG/JPEG as a new layer, or swaps the picture of layer `replaceId`.
+let warnedStorage = false;
+async function addImage(file, replaceId = null) {
+  if (!isImageFile(file)) { toast('Choose a PNG or JPEG image.'); return; }
+  let res;
+  try { res = await addImageFile(file); } catch { toast('This browser could not read that image.'); return; }
+  if (!res.stored && !warnedStorage) {
+    warnedStorage = true;
+    toast('This browser can’t store the image, so it won’t be kept after you close the page.', 4200);
+  }
+  const target = replaceId ? findObj(replaceId) : null;
+  if (target && target.type === 'image') {
+    target.image.id = res.id;
+    target.image.name = res.name;
+    changed(target, 'geometry', true);
+    panels.renderLayers();
+    panels.renderInspector();
+    return;
+  }
+  addObject('image', { image: { id: res.id, name: res.name } });
+}
+
+// drop a PNG or JPEG anywhere on the page
+let dragDepth = 0;
+const draggingFiles = (e) => !!e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files');
+window.addEventListener('dragenter', (e) => {
+  if (!draggingFiles(e)) return;
+  e.preventDefault();
+  dragDepth++;
+  document.body.classList.add('dropping');
+});
+window.addEventListener('dragover', (e) => {
+  if (!draggingFiles(e)) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'copy';
+});
+window.addEventListener('dragleave', (e) => {
+  if (!draggingFiles(e)) return;
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (!dragDepth) document.body.classList.remove('dropping');
+});
+window.addEventListener('drop', (e) => {
+  if (!draggingFiles(e)) return;
+  e.preventDefault();
+  dragDepth = 0;
+  document.body.classList.remove('dropping');
+  const files = Array.from(e.dataTransfer.files || []);
+  const f = files.find(isImageFile) || files[0];
+  if (f) addImage(f);
+});
 
 function duplicate(id) {
   const src = findObj(id);
@@ -484,8 +586,8 @@ function setVisible(id, v) {
 function changed(obj, kind, commit) {
   const rt = ensureRuntime(obj);
   if (kind === 'geometry') requestBuild(obj, !commit);
-  else if (kind === 'look') applyLook(rt.mat, obj.look);
-  else if (kind === 'flow') applyFlow(rt.mat, obj.liquid);
+  else if (kind === 'look') applyMaterial(obj);
+  else if (kind === 'flow') applyFlowAll(obj);
   else if (kind === 'droplets') syncDroplets(obj, rt);
   else if (kind === 'transform') applyTransform(obj);
   scheduleSave();
@@ -504,7 +606,7 @@ function applyLookToAll(src) {
   for (const o of state.objects) {
     if (o === src) continue;
     o.look = clone(src.look);
-    applyLook(ensureRuntime(o).mat, o.look);
+    applyMaterial(o);
   }
   scheduleSave();
   toast('Material applied to every layer');
@@ -608,10 +710,26 @@ const app = {
   exportPNG: (o) => exportPNG(app, o),
   recordVideo: (o) => recordVideo(app, o),
   exportGLB: () => exportGLB(app),
-  saveSceneFile: () => saveFile('liquid-type-scene.json', JSON.stringify(serial(), null, 1)),
+  addImage: (file) => addImage(file),
+  replaceImage: (id, file) => addImage(file, id),
+  // { thumb, keying, status } for an image layer's inspector and layer row
+  imageInfo(obj) {
+    const info = imageInfo(obj.image.id, obj.image);
+    const rt = runtime.get(obj.id);
+    return { thumb: info ? info.thumb : null, keying: info ? info.keying : false, status: rt ? rt.status : '' };
+  },
+  // scene files carry their pictures, so they open in any browser
+  async saveSceneFile() {
+    const data = serial();
+    const ids = [...new Set(state.objects.filter((o) => o.type === 'image').map((o) => o.image.id))];
+    const images = ids.length ? await sceneImages(ids) : null;
+    return saveFile('liquid-type-scene.json', JSON.stringify(images ? { ...data, images } : data, null, 1));
+  },
   async openSceneFile(file) {
     try {
-      const data = normalize(JSON.parse(await file.text()));
+      const raw = JSON.parse(await file.text());
+      if (raw && raw.images) await importSceneImages(raw.images);
+      const data = normalize(raw);
       if (!data) throw new Error('bad');
       loadState(data);
       toast('Scene opened');
@@ -643,6 +761,7 @@ function loop() {
 
   runtime.forEach((rt) => {
     rt.mat.userData.uniforms.uTime.value = time;
+    if (rt.dropMat) rt.dropMat.userData.uniforms.uTime.value = time;
     for (const d of rt.drops) {
       const b = d.userData.base;
       d.position.y = b.y + Math.sin(time * 0.9 + b.phase) * 0.022;
@@ -699,6 +818,7 @@ async function boot() {
   if (!saved && window.matchMedia('(prefers-reduced-motion: reduce)').matches) initial.scene.motion = false;
   if (!saved) frameOnReady = true;
   loadState(initial);
+  pruneImages(state.objects.filter((o) => o.type === 'image').map((o) => o.image.id));
   if (!saved) setTimeout(() => toast('Example scene loaded. Select a shape to edit it, or add your own phrase.', 4200), 900);
   panels.syncToolbar();
   document.getElementById('boot').classList.add('done');

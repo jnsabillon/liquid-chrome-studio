@@ -1,4 +1,5 @@
 // fonts.js — curated Google Fonts that inflate well, plus your own uploaded fonts.
+import { dbPut, dbEntries } from './db.js';
 
 export const FONTS = [
   { family: 'Modak', css: 'Modak', weight: 400, tag: 'Blobby' },
@@ -65,19 +66,9 @@ export async function ensureFont(family) {
 }
 
 // ---------- uploaded fonts (kept in this browser via IndexedDB) ----------
-function openDB() {
-  return new Promise((resolve, reject) => {
-    const r = indexedDB.open('liquid-chrome-studio', 1);
-    r.onupgradeneeded = () => r.result.createObjectStore('fonts');
-    r.onsuccess = () => resolve(r.result);
-    r.onerror = () => reject(r.error);
-  });
-}
-
 async function storeFont(name, buf) {
   try {
-    const db = await openDB();
-    db.transaction('fonts', 'readwrite').objectStore('fonts').put(buf, name);
+    await dbPut('fonts', name, buf);
   } catch { /* storage unavailable: font lasts for this session */ }
 }
 
@@ -99,13 +90,7 @@ export async function addFontFile(file) {
 
 export async function restoreFonts() {
   try {
-    const db = await openDB();
-    const rows = await new Promise((resolve) => {
-      const out = [];
-      const req = db.transaction('fonts').objectStore('fonts').openCursor();
-      req.onsuccess = () => { const c = req.result; if (c) { out.push([c.key, c.value]); c.continue(); } else resolve(out); };
-      req.onerror = () => resolve(out);
-    });
+    const rows = await dbEntries('fonts');
     for (const [name, buf] of rows) { try { await registerFace(name, buf); } catch { /* skip broken */ } }
   } catch { /* no storage */ }
 }
