@@ -439,6 +439,73 @@ function scheduleSave() {
   saveTimer = setTimeout(() => {
     try { localStorage.setItem(STORE_KEY, JSON.stringify(serial())); } catch { /* storage unavailable */ }
   }, 700);
+  recordHistory();
+}
+
+// ---------- undo / redo ----------
+// Every change already ends in scheduleSave(), so history snapshots the layers and scene settings
+// shortly after things settle; a slider drag or gizmo drag becomes one step. Camera position and
+// play/pause are views, not edits, so they are left out (lens and auto orbit are kept).
+const HISTORY_MAX = 100;
+let undoStack = [], redoStack = [], lastSnap = null, histTimer = 0;
+function snapshot() {
+  const C = state.scene.camera;
+  return JSON.stringify({ objects: state.objects, scene: { ...state.scene, motion: undefined, camera: { fov: C.fov, orbit: C.orbit } } });
+}
+function recordHistory() {
+  clearTimeout(histTimer);
+  histTimer = setTimeout(commitHistory, 400);
+}
+function commitHistory() {
+  clearTimeout(histTimer);
+  histTimer = 0;
+  if (!state) return;
+  const s = snapshot();
+  if (s === lastSnap) return;
+  if (lastSnap !== null) {
+    undoStack.push(lastSnap);
+    if (undoStack.length > HISTORY_MAX) undoStack.shift();
+    redoStack = [];
+  }
+  lastSnap = s;
+}
+function undo() {
+  if (histTimer) commitHistory();
+  if (!undoStack.length) { toast('Nothing to undo'); return; }
+  redoStack.push(lastSnap);
+  restoreSnapshot(undoStack.pop());
+}
+function redo() {
+  if (histTimer) commitHistory();
+  if (!redoStack.length) { toast('Nothing to redo'); return; }
+  undoStack.push(lastSnap);
+  restoreSnapshot(redoStack.pop());
+}
+// Applies a snapshot in place: layers that still exist keep their mesh (rebuilt only if their
+// shape changed), removed ones are disposed, returning ones are rebuilt.
+function restoreSnapshot(s) {
+  const snap = JSON.parse(s);
+  const ids = new Set(snap.objects.map((o) => o.id));
+  [...runtime.keys()].forEach((id) => { if (!ids.has(id)) disposeRuntime(id); });
+  const C = state.scene.camera;
+  state.objects = snap.objects;
+  state.scene = { ...snap.scene, motion: state.scene.motion, camera: { ...C, fov: snap.scene.camera.fov, orbit: snap.scene.camera.orbit } };
+  for (const o of state.objects) {
+    const had = runtime.has(o.id);
+    syncObject(o);
+    requestBuild(o, false);
+    if (had) syncDroplets(o, runtime.get(o.id));
+  }
+  applyScene(false);
+  select(selectedId && ids.has(selectedId) ? selectedId : null);
+  panels.renderLayers();
+  panels.renderInspector();
+  panels.syncToolbar();
+  lastSnap = snapshot();
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    try { localStorage.setItem(STORE_KEY, JSON.stringify(serial())); } catch { /* storage unavailable */ }
+  }, 700);
 }
 function loadSaved() {
   try { return normalize(JSON.parse(localStorage.getItem(STORE_KEY) || 'null')); } catch { return null; }
@@ -683,7 +750,16 @@ function toggleUI() {
   if (hidden) toast('Interface hidden. Press H to bring it back.');
 }
 
+// text fields keep the browser's own undo; sliders, toggles and buttons hand ⌘Z to the scene
+const TEXT_FIELD = 'textarea, select, [contenteditable="true"], input:not([type=range]):not([type=checkbox]):not([type=radio]):not([type=color]):not([type=button]):not([type=file])';
 window.addEventListener('keydown', (e) => {
+  const mod = e.metaKey || e.ctrlKey;
+  const kz = e.key.toLowerCase();
+  if (mod && (kz === 'z' || kz === 'y') && !(e.target.closest && e.target.closest(TEXT_FIELD))) {
+    e.preventDefault();
+    if (kz === 'y' || e.shiftKey) redo(); else undo();
+    return;
+  }
   if (e.target.closest && e.target.closest('input, textarea, select, [contenteditable="true"]')) return;
   const k = e.key.toLowerCase();
   if (k === 'w') setMode('translate');
@@ -705,7 +781,7 @@ const app = {
   get selectedId() { return selectedId; },
   selected: selectedObj,
   recording: null,
-  select, addObject, duplicate, removeObject, setVisible, changed, sceneChanged, applyLookToAll,
+  select, addObject, duplicate, removeObject, setVisible, changed, sceneChanged, applyLookToAll, undo, redo,
   setMode, toggleSpace, toggleMotion, toggleUI, frameAll, setRenderScale, setFullFrame,
   exportPNG: (o) => exportPNG(app, o),
   recordVideo: (o) => recordVideo(app, o),
