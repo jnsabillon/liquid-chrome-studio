@@ -45,10 +45,13 @@ body {
 /* ---------- boot ---------- */
 #boot { position: fixed; inset: 0; z-index: 40; display: grid; place-items: center; background: var(--bg); transition: opacity .7s ease .15s, visibility .7s ease .15s; }
 body.ready #boot.done { opacity: 0; visibility: hidden; }
-.boot-inner { text-align: center; padding-inline: 24px; }
-.boot-mark { font: 800 clamp(30px, 7vw, 64px)/1 var(--font-display); letter-spacing: -0.02em; background: var(--chrome); background-size: 100% 240%; -webkit-background-clip: text; background-clip: text; color: transparent; animation: sheen 2.6s ease-in-out infinite; }
-#boot-msg { margin: 16px 0 0; color: var(--muted); font: 500 11px var(--font-mono); letter-spacing: .14em; text-transform: uppercase; }
-@keyframes sheen { 0%, 100% { background-position: 0 0; } 50% { background-position: 0 100%; } }
+.boot-inner { display: grid; justify-items: center; gap: 14px; padding-inline: 24px; text-align: center; }
+#boot-msg { margin: 0; white-space: nowrap; color: var(--muted); font: 500 11px/1.5 var(--font-mono); letter-spacing: .04em; }
+#boot.failed #boot-msg { max-width: 40ch; white-space: normal; }
+.boot-line { position: relative; width: min(220px, 60vw); height: 2px; border-radius: 2px; overflow: hidden; background: rgba(255, 255, 255, .1); }
+.boot-line::after { content: ""; position: absolute; inset: 0 auto 0 0; width: 38%; border-radius: inherit; background: linear-gradient(90deg, transparent, #eceef4 30%, #ffffff 50%, #a3a5b3 75%, transparent); animation: boot-sweep 1.5s cubic-bezier(.45, 0, .2, 1) infinite; }
+#boot.failed .boot-line { display: none; }
+@keyframes boot-sweep { from { transform: translateX(-100%); } to { transform: translateX(265%); } }
 
 /* ---------- shell ---------- */
 #ui {
@@ -267,7 +270,8 @@ body.is-recording .panel, body.is-recording .toolbar, body.is-recording #btn-exp
   #toast { bottom: calc(env(safe-area-inset-bottom, 0px) + 128px); }
 }
 @media (prefers-reduced-motion: reduce) {
-  .boot-mark, .rec-badge::before { animation: none; }
+  .rec-badge::before { animation: none; }
+  .boot-line::after { width: 100%; animation: none; opacity: .55; }
   #boot, #toast, .switch, .switch::after { transition: none; }
 }
 </style>
@@ -278,10 +282,32 @@ body.is-recording .panel, body.is-recording .toolbar, body.is-recording #btn-exp
 
 <div id="boot" role="status">
   <div class="boot-inner">
-    <div class="boot-mark">Liquid Chrome</div>
-    <p id="boot-msg">Inflating type</p>
+    <p id="boot-msg">Generating environment...</p>
+    <div class="boot-line" aria-hidden="true"></div>
   </div>
 </div>
+<script>
+  // A different loading line each visit: step through the list, remembering where we left off.
+  (function () {
+    var phrases = [
+      'Generating environment...',
+      'Searching for missing textures...',
+      'Converting coffee into polygons...',
+      'Liquifying your environment...',
+      'Inflating meshes...',
+      'Polishing pixels...',
+      'Aligning the Z-axis...',
+      'Downloading more RAM...'
+    ];
+    var i;
+    try {
+      i = (parseInt(localStorage.getItem('lcs:boot-phrase'), 10) + 1) % phrases.length;
+      if (!(i >= 0)) i = 0;
+      localStorage.setItem('lcs:boot-phrase', String(i));
+    } catch (e) { i = Math.floor(Math.random() * phrases.length); }
+    document.getElementById('boot-msg').textContent = phrases[i];
+  })();
+</script>
 
 <div id="ui" data-sheet="none">
   <header class="topbar">
@@ -382,6 +408,7 @@ body.is-recording .panel, body.is-recording .toolbar, body.is-recording #btn-exp
   setTimeout(function () {
     var b = document.getElementById('boot');
     if (b && !b.classList.contains('done')) {
+      b.classList.add('failed');
       document.getElementById('boot-msg').textContent = 'The 3D engine did not load. Check your connection and reload the page.';
     }
   }, 20000);

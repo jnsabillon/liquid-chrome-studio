@@ -106,6 +106,7 @@ let renderer;
 try {
   renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true, powerPreference: 'high-performance' });
 } catch (e) {
+  document.getElementById('boot').classList.add('failed');
   document.getElementById('boot-msg').textContent = 'This browser could not start WebGL, which the 3D type needs. Try a recent Chrome, Safari or Firefox.';
   throw e;
 }
