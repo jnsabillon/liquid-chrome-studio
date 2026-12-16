@@ -2,8 +2,9 @@
 #
 #   python3 scripts/serve.py [port]      then open http://localhost:5192
 #
-# - Wraps index.html in the same minimal document head claude.ai adds when the
-#   page is published (charset + mobile viewport), so local and live match.
+# - Serves index.html as it is when it is a full document (it is now, so it runs
+#   on GitHub Pages too). A fragment without <!doctype> is wrapped in the minimal
+#   head claude.ai's page wrapper adds (charset + mobile viewport).
 # - Tells the browser never to cache, so edits show up on a plain reload.
 # - Listens on loopback only (IPv4 and IPv6); other machines can't reach it.
 import functools
@@ -33,7 +34,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         path = self.path.split("?", 1)[0].split("#", 1)[0]
         if path in ("/", "/index.html"):
             with open(os.path.join(ROOT, "index.html"), "rb") as f:
-                body = HEAD.encode() + f.read() + TAIL.encode()
+                body = f.read()
+            if not body.lstrip()[:9].lower().startswith(b"<!doctype"):
+                body = HEAD.encode() + body + TAIL.encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))

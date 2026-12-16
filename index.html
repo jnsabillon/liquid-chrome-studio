@@ -1,8 +1,16 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Liquid Chrome Studio</title>
+<meta name="description" content="Turn phrases and PNG or JPEG images into inflated, liquid-chrome 3D type in the browser.">
 <meta name="claude:viewport-fit-sides" content="cover">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Unbounded:wght@600;800&family=Instrument+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap">
+<!-- base styles the page was built against (they match the claude.ai page wrapper) -->
+<style>:root{color-scheme:light;padding-top:env(safe-area-inset-top);padding-bottom:env(safe-area-inset-bottom)}body{margin:0;font:14px system-ui}img{max-width:100%}[hidden]{display:none!important}</style>
 <style>
 :root {
   /* Layout: full-bleed WebGL stage; floating smoked-glass instrument panels (layers left, inspector right, tools bottom). */
@@ -263,6 +271,8 @@ body.is-recording .panel, body.is-recording .toolbar, body.is-recording #btn-exp
   #boot, #toast, .switch, .switch::after { transition: none; }
 }
 </style>
+</head>
+<body>
 
 <canvas id="gl" aria-label="3D viewport with liquid chrome type"></canvas>
 
@@ -383,3 +393,5 @@ body.is-recording .panel, body.is-recording .toolbar, body.is-recording #btn-exp
 } }
 </script>
 <script type="module" src="js/main.js"></script>
+</body>
+</html>

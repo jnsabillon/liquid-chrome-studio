@@ -2,7 +2,9 @@
 
 A browser tool that turns phrases into inflated, liquid-chrome 3D type. Tune how melted it looks, change the material, lights and refraction, arrange phrases, stars and blobs in 3D, and export PNG, video, or a GLB model.
 
-Live page (private to you until you share it): https://claude.ai/artifact/WhjLzNunkjumN9XJeSuTNw
+**Use it:** https://jnsabillon.github.io/liquid-chrome-studio/
+
+It runs entirely in your browser. Scenes, uploaded fonts and images stay in that browser's storage until you save a scene file.
 
 ## Run it locally
 
@@ -10,7 +12,7 @@ Live page (private to you until you share it): https://claude.ai/artifact/WhjLzN
 python3 scripts/serve.py
 ```
 
-Then open http://localhost:5192. It needs an internet connection, because three.js and the fonts load from CDNs. Downloads use a plain browser download locally; on claude.ai they go through the viewer's save prompt.
+Then open http://localhost:5192. It needs an internet connection, because three.js and the fonts load from CDNs. Any static file server works too, since `index.html` is a complete page; this one just turns caching off.
 
 ## Image layers
 
@@ -35,7 +37,7 @@ This runs the unit tests for the pixel processing in `js/imagecore.js` (Node 18 
 
 | Path | What it does |
 | --- | --- |
-| `index.html` | Page markup and styles. Published as-is; claude.ai adds the document head (charset, viewport). |
+| `index.html` | The page: markup and styles |
 | `js/main.js` | Scene, layer state, selection and gizmos, autosave, render loop |
 | `js/inflate.js` | Text, star, blob or image outline → drips, wobble, melt → Poisson inflation → mesh (with UVs and relief for images) |
 | `js/images.js` | Uploaded images: decode, store, and the cached mask, color texture and relief map per layer setting |
@@ -51,7 +53,7 @@ This runs the unit tests for the pixel processing in `js/imagecore.js` (Node 18 
 
 ## Updating the live page
 
-The live page is a claude.ai artifact. After changing files here, ask Claude to republish `index.html` and the `js/` files to the URL above, which keeps the same link.
+GitHub Pages serves the `main` branch as it is (`.nojekyll` turns off Jekyll). Push to `main` and the site updates within a minute or two.
 
 ## Gotcha
 
